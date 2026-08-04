@@ -1,0 +1,89 @@
+x-airflow-common:
+  &airflow-common
+  image: ${AIRFLOW_IMAGE_NAME:-apache/airflow:3.1.8}
+  environment:
+    - AIRFLOW__CORE__EXECUTOR=LocalExecutor
+    - AIRFLOW__DATABASE__SQL_ALCHEMY_CONN=postgresql+psycopg2://airflow:airflow@postgres-airflow/airflow
+    - AIRFLOW__CORE__LOAD_EXAMPLES=False
+    - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=False
+    # FIX FOR CURRENT BUG: Airflow 3 Simple Auth Manager
+    - AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_USERS=admin:admin
+    # FIX FOR FUTURE BUG: Shared secret for internal API communication
+    - AIRFLOW__API_AUTH__JWT_SECRET=super_secret_jwt_key_for_airflow_3
+  volumes:
+    - ./dags:/opt/airflow/dags
+    - ./logs:/opt/airflow/logs
+  depends_on:
+    - postgres-airflow
+
+services:
+  # 1. Metadata DB for Airflow
+  postgres-airflow:
+    image: postgres:13
+    environment:
+      - POSTGRES_USER=airflow
+      - POSTGRES_PASSWORD=airflow
+      - POSTGRES_DB=airflow
+    ports:
+      - "5433:5432"
+
+  # 2. Airflow Initialization (Cleaned up for v3)
+  airflow-init:
+    <<: *airflow-common
+    command: airflow db migrate
+    depends_on:
+      - postgres-airflow
+
+  # 3. Airflow API Server (Replaces Webserver in v3)
+  airflow-api-server:
+    <<: *airflow-common
+    command: api-server
+    ports:
+      - "8080:8080"
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "http://localhost:8080/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    depends_on:
+      - postgres-airflow
+      - airflow-init
+
+  # 4. Airflow Scheduler
+  airflow-scheduler:
+    <<: *airflow-common
+    command: scheduler
+    depends_on:
+      - postgres-airflow
+      - airflow-init
+
+  # 4.5. Airflow DAG Processor (Mandatory in v3 for parsing DAGs)
+  airflow-dag-processor:
+    <<: *airflow-common
+    command: dag-processor
+    depends_on:
+      - postgres-airflow
+      - airflow-init
+
+  # 5. PostgreSQL (Pagila Source Database - Pinned to Stable Standard)
+  postgres-pagila:
+    image: postgres:13
+    environment:
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+      - POSTGRES_DB=pagila
+    ports:
+      - "5432:5432"
+    volumes:
+      - ./init_scripts/postgres:/docker-entrypoint-initdb.d
+
+  # 6. MySQL (Sakila Source Database)
+  mysql-sakila:
+    image: mysql:8.0
+    environment:
+      - MYSQL_ROOT_PASSWORD=mysql
+      - MYSQL_DATABASE=sakila
+    ports:
+      - "3306:3306"
+    volumes:
+      - ./init_scripts/mysql:/docker-entrypoint-initdb.d
