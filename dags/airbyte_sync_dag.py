@@ -1,6 +1,9 @@
-from airflow.decorators import dag
+from airflow.sdk import dag, task
 from airflow.providers.airbyte.operators.airbyte import AirbyteTriggerSyncOperator
+from airflow.providers.snowflake.hooks.snowflake import SnowflakeHook
 import pendulum
+
+ADMIN_ROLES = {'ACCOUNTADMIN', 'SECURITYADMIN', 'SYSADMIN', 'ORGADMIN'}
 
 
 @dag(
@@ -13,7 +16,8 @@ import pendulum
 def airbyte_elt_sync_pipeline():
     """
     This DAG triggers the Airbyte connections to sync data
-    from local Postgres (Pagila) and MySQL (Sakila) to Snowflake.
+    from local Postgres (Pagila) and MySQL (Sakila) to Snowflake,
+    then verifies the result using Airflow's own development role.
     """
 
     sync_pagila = AirbyteTriggerSyncOperator(
@@ -30,7 +34,49 @@ def airbyte_elt_sync_pipeline():
         asynchronous=False,
     )
 
-    sync_pagila >> sync_sakila
+    @task
+    def verify_replication():
+        """
+        Confirms Airflow reaches Snowflake as its least-privilege development
+        role, then reports what the syncs actually landed in each raw schema.
+
+        Uses SnowflakeHook rather than SnowflakeOperator, per the project
+        constraint on raw SQL executed outside dbt.
+        """
+        hook = SnowflakeHook(snowflake_conn_id='snowflake_dev')
+
+        user, role, warehouse = hook.get_first(
+            "SELECT CURRENT_USER(), CURRENT_ROLE(), CURRENT_WAREHOUSE()"
+        )
+        print(f"Connected to Snowflake as user={user}, role={role}, warehouse={warehouse}")
+
+        if role.upper() in ADMIN_ROLES:
+            raise ValueError(
+                f"Airflow must operate under a development role, but connected as '{role}'."
+            )
+
+        schema_counts = hook.get_records(
+            """
+            SELECT table_schema,
+                   COUNT(*) AS table_count,
+                   COALESCE(SUM(row_count), 0) AS total_rows
+            FROM SADA_DB.INFORMATION_SCHEMA.TABLES
+            WHERE table_type = 'BASE TABLE'
+            GROUP BY table_schema
+            ORDER BY table_schema
+            """
+        )
+
+        if not schema_counts:
+            raise ValueError(
+                "No tables visible in SADA_DB - either replication landed nothing"
+                "or the development role is missing SELECT grants."
+            )
+
+        for schema, table_count, total_rows in schema_counts:
+            print(f"{schema}: {table_count} tables, {total_rows} rows")
+
+    sync_pagila >> sync_sakila >> verify_replication()
 
 
 airbyte_elt_sync_pipeline()
