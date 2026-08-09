@@ -19,3 +19,6 @@ dags/__pycache__/
 # AI assistant context (local only)
 CLAUDE.md
 context/
+
+# Snowflake key-pair credentials
+secrets/

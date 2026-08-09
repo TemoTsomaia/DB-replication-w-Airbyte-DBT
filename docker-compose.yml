@@ -12,12 +12,17 @@ x-airflow-common:
     - AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION=False
     - AIRFLOW__CORE__SIMPLE_AUTH_MANAGER_ALL_ADMINS=True
     - AIRFLOW__API_AUTH__JWT_SECRET=super_secret_jwt_key_for_airflow_3
+    - AIRFLOW__CORE__FERNET_KEY=${AIRFLOW_FERNET_KEY}
     - AIRFLOW_CONN_POSTGRES_PAGILA=postgresql://postgres:postgres@postgres-pagila:5432/pagila
     - AIRFLOW_CONN_MYSQL_SAKILA=mysql://root:mysql@mysql-sakila:3306/sakila
+    # JSON form rather than a URI because key-pair auth needs structured extras.
+    - 'AIRFLOW_CONN_SNOWFLAKE_DEV={"conn_type":"snowflake","login":"AIRFLOW_USER","schema":"PUBLIC","extra":{"account":"${SNOWFLAKE_ACCOUNT}","warehouse":"AIRFLOW_WAREHOUSE","database":"ANALYTICS_DB","role":"AIRFLOW_ROLE","private_key_file":"/opt/airflow/secrets/airflow_snowflake_key.p8"}}'
+    - 'AIRFLOW_CONN_AIRBYTE_SADA_CONN={"conn_type":"airbyte","host":"${AIRBYTE_SERVER_URL}","login":"${AIRBYTE_CLIENT_ID}","password":"${AIRBYTE_CLIENT_SECRET}","schema":"${AIRBYTE_TOKEN_URL}"}'
   volumes:
     - ./dags:/opt/airflow/dags
     - ./logs:/opt/airflow/logs
     - ./init_scripts:/opt/airflow/init_scripts
+    - ./secrets:/opt/airflow/secrets:ro
 
 services:
   postgres-airflow:
