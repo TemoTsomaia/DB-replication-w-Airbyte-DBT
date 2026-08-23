@@ -1,0 +1,275 @@
+version: 2
+
+models:
+
+  - name: dim_film
+    description: >
+      Film dimension with category resolved inline. One row per film, 1,000 rows.
+
+      Category is an attribute rather than a bridge because film_category holds
+      exactly one category for every one of the 1,000 films (verified;
+      `assert_film_has_single_category` fails the build if that changes).
+
+      **This model owns the project's definition of a children's film.**
+      `is_children_film` is true when `category_name = 'Children'` - the genre,
+      not the MPAA rating. Rationale:
+
+        * 'Children' is a genre the business curates in its own taxonomy. An
+          MPAA rating is an age-suitability certificate issued by an external
+          body; the two answer different questions.
+        * G/PG covers 372 of 1,000 films and includes action, sci-fi and horror
+          titles no one would shelve as children's content. It measures "safe
+          for a child to watch", not "made for children". The Children genre is
+          60 films.
+        * Every other category-based model in the analytics layer keys off the
+          same `category_name`, so using the genre keeps results comparable
+          across models.
+
+      Keeping the definition here, in one boolean column, means revisiting it
+      later is a one-line change rather than an edit across several models.
+    columns:
+      - name: film_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: film_title
+        description: Film title.
+        data_tests: [not_null]
+      - name: category_name
+        description: Genre. Exactly one per film.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_category')
+                field: category_name
+      - name: mpaa_rating
+        description: >
+          MPAA certificate. Retained for reporting but explicitly NOT the basis
+          of `is_children_film`.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['G', 'PG', 'PG-13', 'R', 'NC-17']
+      - name: inventory_copies
+        description: Number of physical copies across all stores. 0 for 42 films.
+        data_tests: [not_null]
+      - name: is_in_inventory
+        description: >
+          False for the 42 films held by no store. Means "has no inventory row
+          at all", not "all copies currently rented out".
+        data_tests: [not_null]
+      - name: is_children_film
+        description: True for the 60 films in the 'Children' genre. See model description.
+        data_tests: [not_null]
+
+  - name: dim_actor
+    description: >
+      Actor dimension. One row per actor, 200 rows. Carries catalogue film
+      counts as attributes (how many films the actor appears in), NOT rental
+      counts - rental popularity is a fact-table question and lives in
+      analytics/top_rented_actors.
+    columns:
+      - name: actor_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: actor_full_name
+        description: Title-cased "First Last".
+        data_tests: [not_null]
+      - name: film_count
+        description: Films the actor appears in, from the bridge.
+        data_tests: [not_null]
+      - name: children_film_count
+        description: >
+          Of those, how many are in the 'Children' genre - counted against the
+          same definition as dim_film.is_children_film.
+        data_tests: [not_null]
+
+  - name: dim_customer
+    description: >
+      Customer dimension with location resolved to country. One row per
+      customer, 599 rows.
+
+      Holds no revenue or rental totals on purpose: those are additive measures
+      and belong in the fact tables, where filtering by date still yields a
+      correct answer. A "lifetime value" column here would silently ignore any
+      date filter a report applied.
+    columns:
+      - name: customer_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: customer_full_name
+        description: Title-cased "First Last".
+        data_tests: [not_null]
+      - name: city_name
+        description: Customer's city.
+        data_tests: [not_null]
+      - name: country_name
+        description: Customer's country.
+        data_tests: [not_null]
+      - name: store_id
+        description: Home store.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_store')
+                field: store_id
+
+  - name: dim_date
+    description: >
+      Daily date dimension, generated rather than sourced. One row per calendar
+      day; 730 rows spanning 2005-01-01 .. 2006-12-31.
+
+      The range is DERIVED from the fact dates (whole calendar years, earliest
+      to latest event) rather than hardcoded. That is deliberate: if the source
+      split had gone wrong and Pagila's 2022 dates were mixed in with Sakila's
+      2005 ones, this model would balloon to ~6,600 mostly-empty rows - a
+      visible symptom of the silent failure described in sources.yml.
+
+      `date_key` is an integer YYYYMMDD so facts join on a number.
+    columns:
+      - name: date_key
+        description: Integer YYYYMMDD primary key.
+        data_tests: [unique, not_null]
+      - name: date_day
+        description: The calendar date.
+        data_tests: [unique, not_null]
+      - name: day_of_week_iso
+        description: >
+          1 = Monday .. 7 = Sunday. ISO numbering so results do not depend on
+          the Snowflake session's WEEK_START parameter.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3, 4, 5, 6, 7]
+                quote: false
+      - name: is_weekend
+        description: True for ISO days 6 and 7.
+        data_tests: [not_null]
+
+  - name: fact_rental
+    description: >
+      **Operations fact.** One row per rental event, 16,044 rows. Grain: rental.
+
+      Answers how the rental operation is performing - volume, how long stock is
+      out, lateness against each film's own contractual window.
+
+      Carries no payment amount. Mixing an additive currency measure into this
+      grain would let a reader sum revenue over rows filtered by *return* date,
+      which is not a meaningful revenue figure. See the block comment above for
+      the full two-fact rationale.
+    columns:
+      - name: rental_id
+        description: Primary key (degenerate dimension).
+        data_tests: [unique, not_null]
+      - name: rental_date_key
+        description: FK to dim_date.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: return_date_key
+        description: >
+          FK to dim_date; null for the 183 rentals still out. dbt's
+          relationships test ignores nulls, so this is tested without a
+          not_null.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: customer_id
+        description: FK to dim_customer.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customer')
+                field: customer_id
+      - name: film_id
+        description: FK to dim_film, resolved via inventory.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_film')
+                field: film_id
+      - name: store_id
+        description: Store that held the copy.
+        data_tests: [not_null]
+      - name: rental_duration_hours
+        description: >
+          Hours held, to 2dp. Null for unreturned rentals, so averages over this
+          column are averages over returned rentals only.
+      - name: is_returned
+        description: Whether the copy has come back.
+        data_tests: [not_null]
+      - name: is_returned_late
+        description: Late against the film's contractual window. Null if still out.
+
+  - name: fact_revenue
+    description: >
+      **Finance fact.** One row per payment, 16,049 rows, 67,416.51 total.
+      Grain: payment.
+
+      Answers how much money came in, when, from whom, and - where the rental
+      link exists - for what.
+
+      This is the model that retains the 5 orphan payments (9.95) that have no
+      rental_id. Being built at payment grain with a LEFT JOIN to rental, no
+      join can drop them; `has_linked_rental` marks them; and store_id is
+      resolved through staff_id rather than the rental, so their revenue still
+      attributes to a store. Guarded by
+      `assert_revenue_reconciles_to_source` and
+      `assert_orphan_payments_retained`.
+    columns:
+      - name: payment_id
+        description: Primary key (degenerate dimension).
+        data_tests: [unique, not_null]
+      - name: rental_id
+        description: >
+          FK to fact_rental, NULLABLE by design - 5 rows have no rental link.
+          No not_null test: that would assert the revenue away.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('fact_rental')
+                field: rental_id
+      - name: customer_id
+        description: FK to dim_customer. Present on all rows, including orphans.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_customer')
+                field: customer_id
+      - name: store_id
+        description: >
+          Attributed via the cashier (staff_id), not via the rental, so it is
+          non-null for all 16,049 payments including the 5 orphans.
+        data_tests: [not_null]
+      - name: film_id
+        description: >
+          FK to dim_film via the rental. Null for the 5 orphans - the reason
+          highest_revenue_category carries an explicit unattributed bucket.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('dim_film')
+                field: film_id
+      - name: payment_date_key
+        description: FK to dim_date.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('dim_date')
+                field: date_key
+      - name: amount
+        description: Payment amount, NUMBER(10,2). Sums to 67,416.51.
+        data_tests: [not_null]
+      - name: has_linked_rental
+        description: False for exactly the 5 orphan payments.
+        data_tests: [not_null]

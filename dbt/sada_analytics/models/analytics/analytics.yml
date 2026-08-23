@@ -1,0 +1,194 @@
+version: 2
+
+models:
+
+  - name: film_category_distribution
+    description: >
+      Films per category across the catalogue, ordered by film_count descending.
+      One row per category, 16 rows.
+
+      Counts catalogue films, not rentals - a film held by no store still counts.
+      Every film has exactly one category, so film_count sums to exactly 1,000.
+    columns:
+      - name: category_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: film_count
+        description: Films in this genre. Sums to 1,000 across all rows.
+        data_tests: [not_null]
+      - name: pct_of_catalogue
+        description: film_count as a percentage of all 1,000 films. Sums to 100.00.
+        data_tests: [not_null]
+      - name: category_rank
+        description: Position by film_count, 1 = largest genre.
+        data_tests: [not_null]
+
+  - name: top_rented_actors
+    description: >
+      The ten most-rented actors, ordered by rental_count descending. Exactly 10
+      rows, enforced by `assert_top_rented_actors_returns_ten_rows`.
+
+      An actor's rental_count is the number of rentals of any film they are
+      billed in.
+
+      The cut is made with ROW_NUMBER (tie broken on actor_id) so the model
+      always returns exactly ten rows; `rank() <= 10` could return eleven or more
+      on a boundary tie. rental_rank still uses RANK semantics, so any tie stays
+      visible in the output.
+
+      CAVEAT: a rental credits EVERY actor billed in the film, so rental_count is
+      NOT additive across actors - summing it gives a multiple of the 16,044 real
+      rentals. It is a per-actor popularity measure, not a decomposition of
+      rental volume. Any report that totals this column is wrong.
+    columns:
+      - name: actor_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: rental_count
+        description: Rentals of films this actor appears in. Not additive - see description.
+        data_tests: [not_null]
+      - name: rental_rank
+        description: >
+          Position by rental_count, 1 = most rented. RANK semantics, so tied
+          actors share a rank.
+        data_tests: [not_null]
+
+  - name: highest_revenue_category
+    description: >
+      The category with the highest total revenue. Selected with RANK() = 1
+      rather than LIMIT 1, so a tie for first place returns every tied category
+      instead of silently picking one.
+
+      Revenue is the sum of payment amounts, attributed to a category through
+      payment -> rental -> inventory -> film -> category.
+
+      SCOPE: that path needs a rental link, so the 5 payments with a null
+      rental_id (9.95 of 67,416.51) carry no category and are excluded. They
+      cannot change the ranking - 9.95 is far below the margin between first and
+      second place. fact_revenue remains the reconciling total, guarded by
+      `assert_revenue_reconciles_to_source`.
+    columns:
+      - name: category_id
+        description: Primary key of the winning category.
+        data_tests: [unique, not_null]
+      - name: category_name
+        description: The category with the highest total revenue.
+        data_tests: [not_null]
+      - name: total_revenue
+        description: Sum of payment amounts attributed to this category.
+        data_tests: [not_null]
+
+  - name: films_not_in_inventory
+    description: >
+      Films with no inventory record: 42 of 1,000. One row per film.
+
+      Built as a LEFT JOIN anti-join rather than `NOT IN (subquery)`. NOT IN
+      against a subquery that can yield NULL returns no rows at all, because
+      `x NOT IN (1, NULL)` is UNKNOWN rather than TRUE. The anti-join has no such
+      trap and plans better on Snowflake than a correlated NOT EXISTS.
+
+      "Not in inventory" means no inventory row exists at all - NOT "every copy
+      is currently rented out". Copies on loan still have inventory rows and are
+      correctly absent from this list.
+    columns:
+      - name: film_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: film_title
+        description: Film title.
+        data_tests: [not_null]
+
+  - name: top_children_actors
+    description: >
+      Actors in the top three ranks by Children-genre film count, ties included -
+      so the model can legitimately return more than three rows.
+
+      Ranked by the NUMBER OF FILMS an actor appears in, not by how often those
+      films were rented. This is a catalogue measure, so it reads the film-actor
+      bridge rather than fact_rental.
+
+      Uses DENSE_RANK: the top three distinct film counts, with every tied actor
+      listed. RANK skips ranks after a tie and could cut the third group off
+      entirely; ROW_NUMBER would drop tied actors altogether.
+
+      Children's films are defined by the Children GENRE (60 films) rather than
+      by a G/PG rating (372 films). That definition lives in
+      `dim_film.is_children_film`.
+    columns:
+      - name: actor_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: children_film_count
+        description: Films in the Children genre this actor appears in.
+        data_tests: [not_null]
+      - name: children_film_rank
+        description: DENSE_RANK by children_film_count; only ranks 1-3 are returned.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: [1, 2, 3]
+                quote: false
+
+  - name: customer_distribution_by_city
+    description: >
+      Active and inactive customer counts per city, ordered by
+      inactive_customers descending.
+
+      One row per city that has at least one customer: 597 of the 600 cities in
+      the lookup. The other 3 have no customers and are absent.
+
+      `active` is already a BOOLEAN in Sakila's customer table, so it maps
+      directly to is_active. (Pagila splits the same idea across an integer
+      `active` and a boolean `activebool` - one more reason the two sources are
+      not interchangeable.)
+    columns:
+      - name: city_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: active_customers
+        description: Customers in this city flagged active.
+        data_tests: [not_null]
+      - name: inactive_customers
+        description: Customers in this city not flagged active. The sort key, descending.
+        data_tests: [not_null]
+      - name: total_customers
+        description: >
+          active_customers + inactive_customers. Sums to 599 across the model.
+        data_tests: [not_null]
+
+  - name: category_rental_hours_analysis
+    description: >
+      The category with the most total rental hours, reported for two city
+      groups: cities whose name starts with "a", and cities whose name contains
+      "-". One row per group, so normally two rows.
+
+      Rental hours attribute through the CUSTOMER's city - the model joins
+      fact_rental -> dim_customer -> city and ignores which store the copy came
+      from. City names are matched case-insensitively.
+
+      Built as a UNION ALL over the two city groups within a single statement,
+      then RANK() = 1 per group, so a tie for top category in either group
+      returns both rows rather than dropping one.
+
+      MEASURE CAVEAT: rental hours exist only for rentals that came back. 183 of
+      16,044 rentals had no return_date at extract time and contribute nothing to
+      total_rental_hours, so both `rental_count` and `returned_rental_count` are
+      reported; the second is the real basis of the hours figure.
+    columns:
+      - name: city_group
+        description: Which city group this row covers.
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['Cities starting with "a"', 'Cities containing "-"']
+      - name: category_name
+        description: The winning category for that city group.
+        data_tests: [not_null]
+      - name: total_rental_hours
+        description: Summed rental hours, over returned rentals only.
+        data_tests: [not_null]
+      - name: returned_rental_count
+        description: The number of rentals actually contributing hours.
+        data_tests: [not_null]
