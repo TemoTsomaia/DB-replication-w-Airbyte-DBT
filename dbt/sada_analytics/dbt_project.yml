@@ -1,0 +1,40 @@
+name: 'sada_analytics'
+version: '1.0.0'
+config-version: 2
+
+profile: 'sada_analytics'
+
+model-paths: ["models"]
+test-paths: ["tests"]
+macro-paths: ["macros"]
+seed-paths: ["seeds"]
+snapshot-paths: ["snapshots"]
+analysis-paths: ["analyses"]
+
+clean-targets:
+  - "target"
+  - "dbt_packages"
+
+# Layer conventions:
+#   staging      views  - one model per raw table, cleaned and renamed only
+#   intermediate views  - joins and business logic, not consumed directly
+#   marts        tables - dimensional model, the stable public interface
+#   analytics    tables - the reporting questions, built only from marts
+#
+# Staging and intermediate are views so they cost nothing to store and always
+# reflect the latest raw load; marts and analytics are tables so BI queries hit
+# materialised results rather than re-running the full join graph.
+models:
+  sada_analytics:
+    staging:
+      +materialized: view
+      +schema: staging
+    intermediate:
+      +materialized: view
+      +schema: intermediate
+    marts:
+      +materialized: table
+      +schema: marts
+    analytics:
+      +materialized: table
+      +schema: analytics

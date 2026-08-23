@@ -22,3 +22,11 @@ context/
 
 # Snowflake key-pair credentials
 secrets/
+
+# dbt build artefacts. The project dir is bind-mounted into the Airflow
+# containers, so dbt writes these straight into the repo.
+dbt/**/target/
+dbt/**/dbt_packages/
+dbt/**/logs/
+dbt/.user.yml
+

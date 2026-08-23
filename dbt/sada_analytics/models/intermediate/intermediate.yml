@@ -1,0 +1,86 @@
+version: 2
+
+models:
+
+  - name: int_film_actor_bridge
+    description: >
+      Resolves the film-to-actor many-to-many into one labelled row per
+      (film_id, actor_id) - 5,462 rows - so no downstream model re-joins three
+      tables to ask which actors were in which films. Both sides come from
+      Pagila, so this join never crosses sources.
+    data_tests:
+      - unique:
+          column_name: "film_id || '-' || actor_id"
+    columns:
+      - name: film_id
+        description: FK to dim_film.
+        data_tests: [not_null]
+      - name: actor_id
+        description: FK to dim_actor.
+        data_tests: [not_null]
+      - name: actor_full_name
+        description: Denormalised from stg_actor for readability.
+        data_tests: [not_null]
+
+  - name: int_rental_facts
+    description: >
+      One row per rental (16,044) with catalogue and store context resolved and
+      the duration measures computed once.
+
+      This model carries the project's ONLY cross-source join:
+      rental (Sakila) -> inventory (Pagila) -> film (Pagila). It is safe because
+      inventory and film are undated - no Pagila timestamp is read here, so no
+      2022 date can contaminate a measure derived from a 2005 rental_date.
+
+      Durations are computed from DATEDIFF in seconds and then divided, not from
+      DATEDIFF('hour'), which truncates to whole units and would bias every
+      average downwards. They are null - never zero - while a rental is still out.
+
+      Deliberately carries no payment amount: revenue is a separate business
+      process with its own grain, in fact_revenue.
+    columns:
+      - name: rental_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: film_id
+        description: Resolved via inventory. Verified non-null for all rentals.
+        data_tests: [not_null]
+      - name: store_id
+        description: Store that held the copy, resolved via inventory.
+        data_tests: [not_null]
+      - name: category_id
+        description: Genre of the rented film, resolved via film_category.
+        data_tests: [not_null]
+      - name: rental_duration_hours
+        description: >
+          Hours between rental_date and return_date, to 2dp. Null for the 183
+          rentals still out - so any average over this column is implicitly over
+          returned rentals only.
+      - name: is_returned
+        description: True where return_date is present. Never null.
+        data_tests: [not_null]
+      - name: is_returned_late
+        description: >
+          Whether the copy came back after the film's own contractual
+          rental_duration_days. Null while the rental is still out, because
+          lateness is not yet determined - not false.
+      - name: days_late
+        description: Days past the contractual window, floored at 0. Null if unreturned.
+
+  - name: int_customer_enriched
+    description: >
+      Customer joined down the full address -> city -> country hierarchy, so
+      dim_customer and any "where are our customers" question read one flat row
+      instead of a four-table join. All four tables come from Sakila. Left joins
+      throughout, so all 599 customers survive even if a location link were
+      missing.
+    columns:
+      - name: customer_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: city_name
+        description: Resolved city.
+        data_tests: [not_null]
+      - name: country_name
+        description: Resolved country.
+        data_tests: [not_null]

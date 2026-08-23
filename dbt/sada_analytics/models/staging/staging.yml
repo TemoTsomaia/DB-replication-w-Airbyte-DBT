@@ -1,0 +1,356 @@
+version: 2
+
+models:
+
+  # ---------------------------------------------------------------------------
+  # Pagila - film catalogue
+  # ---------------------------------------------------------------------------
+
+  - name: stg_film
+    description: >
+      One row per film, from **Pagila**. Cleaned and recast only: no joins, no
+      business logic. `release_year` is cast from Airbyte's TEXT to a number and
+      the two money columns from FLOAT to NUMBER(10,2) so rounding is settled
+      once, here, rather than in each mart.
+    columns:
+      - name: film_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: film_title
+        description: Film title as held in the catalogue.
+        data_tests: [not_null]
+      - name: mpaa_rating
+        description: >
+          MPAA certificate. Note this is NOT how a children's film is defined
+          here - see dim_film.is_children_film.
+        data_tests:
+          - accepted_values:
+              arguments:
+                values: ['G', 'PG', 'PG-13', 'R', 'NC-17']
+      - name: rental_duration_days
+        description: Contractual rental window in days; the baseline for lateness.
+        data_tests: [not_null]
+      - name: rental_rate
+        description: Price to rent, NUMBER(10,2).
+        data_tests: [not_null]
+      - name: language_id
+        description: FK to stg_language.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('stg_language')
+                field: language_id
+
+  - name: stg_actor
+    description: >
+      One row per actor, from **Pagila**. Names are title-cased here because the
+      source stores them upper-case.
+    columns:
+      - name: actor_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: actor_full_name
+        description: Title-cased "First Last".
+        data_tests: [not_null]
+
+  - name: stg_category
+    description: >
+      Film genre lookup, from **Pagila**. 16 rows. Holds the 'Children' genre
+      that the top_children_actors definition depends on.
+    columns:
+      - name: category_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: category_name
+        description: Genre name.
+        data_tests: [unique, not_null]
+
+  - name: stg_language
+    description: Language lookup, from **Pagila**. Values are trimmed of CHAR padding.
+    columns:
+      - name: language_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: language_name
+        description: Trimmed language name.
+        data_tests: [not_null]
+
+  - name: stg_inventory
+    description: >
+      Physical copies of films per store, from **Pagila**. This is the table the
+      project's single cross-source join lands on, so the `relationships` test
+      below is load-bearing: it re-verifies on every build that Sakila's rentals
+      resolve against Pagila's catalogue.
+    columns:
+      - name: inventory_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: film_id
+        description: FK to stg_film.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_film')
+                field: film_id
+      - name: store_id
+        description: >
+          FK to stg_store - and therefore a Pagila column pointing at a Sakila
+          table. Safe because both store tables are the same 2 rows; the
+          relationships test proves it each build.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_store')
+                field: store_id
+
+  - name: stg_film_actor
+    description: Film-to-actor bridge, from **Pagila**. 5,462 rows.
+    data_tests:
+      - unique:
+          column_name: "film_id || '-' || actor_id"
+    columns:
+      - name: film_id
+        description: FK to stg_film. Half of the composite key.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_film')
+                field: film_id
+      - name: actor_id
+        description: FK to stg_actor. Half of the composite key.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_actor')
+                field: actor_id
+
+  - name: stg_film_category
+    description: >
+      Film-to-genre assignment, from **Pagila**. Nominally many-to-many but
+      verified one row per film, which dim_film relies on. `film_id` is tested
+      `unique` here rather than just `not_null` for exactly that reason.
+    columns:
+      - name: film_id
+        description: FK to stg_film. Unique - one category per film.
+        data_tests:
+          - unique
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_film')
+                field: film_id
+      - name: category_id
+        description: FK to stg_category.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_category')
+                field: category_id
+
+  # ---------------------------------------------------------------------------
+  # Sakila - transactions and parties
+  # ---------------------------------------------------------------------------
+
+  - name: stg_rental
+    description: >
+      One row per rental event, from **Sakila**. All 16,044 rows fall in
+      2005-05-24 .. 2006-02-14. 183 rows have a null return_date, meaning the
+      copy was still out when the source was extracted - a valid state, not a
+      defect, so return_date carries no not_null test.
+    columns:
+      - name: rental_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: rental_date
+        description: When the rental started.
+        data_tests: [not_null]
+      - name: return_date
+        description: >
+          When the copy came back; null for 183 rentals still out. Intentionally
+          untested for nullability.
+      - name: inventory_id
+        description: >
+          FK to stg_inventory - the cross-source link (Sakila rental to Pagila
+          inventory). Verified 0 unmatched across all 16,044 rows.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_inventory')
+                field: inventory_id
+      - name: customer_id
+        description: FK to stg_customer.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_customer')
+                field: customer_id
+      - name: staff_id
+        description: FK to stg_staff.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_staff')
+                field: staff_id
+
+  - name: stg_payment
+    description: >
+      One row per payment, from **Sakila**. 16,049 rows totalling 67,416.51.
+
+      Taken from Sakila rather than Pagila on purpose: Pagila's `payment` is a
+      natively partitioned table (parent plus seven monthly partitions), and if
+      those partition streams were ever re-enabled in Airbyte, reading that copy
+      would double-count revenue. Sakila's is a single ordinary table.
+    columns:
+      - name: payment_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: rental_id
+        description: >
+          FK to stg_rental, NULLABLE. 5 of 16,049 payments have no rental link.
+          Deliberately carries no not_null test - that is the documented shape of
+          the data, and fact_revenue is built at payment grain specifically so
+          this revenue is retained rather than joined away.
+        data_tests:
+          - relationships:
+              arguments:
+                to: ref('stg_rental')
+                field: rental_id
+      - name: amount
+        description: Payment amount, NUMBER(10,2).
+        data_tests: [not_null]
+      - name: payment_date
+        description: When the payment was taken.
+        data_tests: [not_null]
+      - name: customer_id
+        description: FK to stg_customer. Populated even for the 5 orphan payments.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_customer')
+                field: customer_id
+      - name: staff_id
+        description: >
+          FK to stg_staff. Populated for all 16,049 rows, which is what lets
+          fact_revenue attribute even orphan payments to a store.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_staff')
+                field: staff_id
+
+  - name: stg_customer
+    description: One row per customer, from **Sakila**. 599 rows across 2 stores.
+    columns:
+      - name: customer_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: customer_full_name
+        description: Title-cased "First Last".
+        data_tests: [not_null]
+      - name: email
+        description: Lower-cased email.
+      - name: is_active
+        description: Boolean in Sakila's copy; Pagila splits this across two columns.
+      - name: address_id
+        description: FK to stg_address.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_address')
+                field: address_id
+      - name: store_id
+        description: FK to stg_store.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_store')
+                field: store_id
+
+  - name: stg_address
+    description: Street-level addresses, from **Sakila**. 603 rows.
+    columns:
+      - name: address_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: city_id
+        description: FK to stg_city.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_city')
+                field: city_id
+
+  - name: stg_city
+    description: City lookup, from **Sakila**. 600 rows.
+    columns:
+      - name: city_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: city_name
+        description: City name. Not unique - some names recur across countries.
+        data_tests: [not_null]
+      - name: country_id
+        description: FK to stg_country.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_country')
+                field: country_id
+
+  - name: stg_country
+    description: Country lookup, from **Sakila**. 109 rows.
+    columns:
+      - name: country_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: country_name
+        description: Country name.
+        data_tests: [unique, not_null]
+
+  - name: stg_staff
+    description: >
+      One row per staff member, from **Sakila**. 2 rows. `password` and
+      `picture` are dropped at this layer - a credential hash and a binary blob
+      that no analytics model has any reason to read.
+    columns:
+      - name: staff_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: store_id
+        description: >
+          FK to stg_store. Also the store-attribution path for payments.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_store')
+                field: store_id
+
+  - name: stg_store
+    description: One row per store, from **Sakila**. 2 rows.
+    columns:
+      - name: store_id
+        description: Primary key.
+        data_tests: [unique, not_null]
+      - name: manager_staff_id
+        description: FK to stg_staff.
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_staff')
+                field: staff_id

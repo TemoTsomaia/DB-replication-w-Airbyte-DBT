@@ -179,7 +179,44 @@ CREATE TABLE film_text (
 --
 -- Triggers for loading film_text from film
 --
+-- Rewritten from the stock Sakila versions, which cannot be used here: they wrap
+-- their bodies in BEGIN ... END and so require `DELIMITER ;;` around them.
+-- DELIMITER is a directive of the *mysql command-line client*, not SQL - the
+-- Airflow SQLExecuteQueryOperator sends statements straight to a Python driver,
+-- which rejects it as a syntax error. That is why these were originally deleted.
+--
+-- All three bodies are single statements, so they need no BEGIN ... END and
+-- therefore no delimiter change at all. Keep them that way.
+--
+-- These must stay in the SCHEMA script, ahead of 02_sakila_data.sql: the data
+-- load inserts 1,000 films and the triggers are what populate film_text from
+-- them (the data file only clears film_text, it never inserts into it).
+--
+-- One deliberate deviation from stock: upd_film drops the
+-- IF (old.title != new.title) ... END IF guard that skipped no-op updates,
+-- because that guard is precisely what forces a multi-statement body. The
+-- result is identical, just marginally less efficient on unchanged updates.
+--
 
+CREATE TRIGGER ins_film AFTER INSERT ON film FOR EACH ROW
+  INSERT INTO film_text (film_id, title, description)
+  VALUES (NEW.film_id, NEW.title, NEW.description);
+
+CREATE TRIGGER upd_film AFTER UPDATE ON film FOR EACH ROW
+  UPDATE film_text
+     SET title = NEW.title, description = NEW.description, film_id = NEW.film_id
+   WHERE film_id = OLD.film_id;
+
+CREATE TRIGGER del_film AFTER DELETE ON film FOR EACH ROW
+  DELETE FROM film_text WHERE film_id = OLD.film_id;
+
+--
+-- Stored procedures and functions (rewards_report, film_in_stock,
+-- film_not_in_stock, get_customer_balance, inventory_held_by_customer,
+-- inventory_in_stock) are intentionally NOT restored. Unlike the triggers above,
+-- their bodies are genuinely multi-statement and cannot avoid DELIMITER. Nothing
+-- in this project calls them, and Airbyte does not replicate routines.
+--
 
 --
 -- Table structure for table `inventory`

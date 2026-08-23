@@ -1,0 +1,155 @@
+version: 2
+
+sources:
+  - name: pagila
+    description: >
+      Raw Pagila (Postgres) replica landed by Airbyte. Used as the FILM
+      CATALOGUE only - film, actor, category and the bridges between them, plus
+      inventory. Every table taken from here is undated reference data, which is
+      what makes it safe to join against Sakila transactions.
+    database: SADA_DB
+    schema: PAGILA
+
+    config:
+      loaded_at_field: _AIRBYTE_EXTRACTED_AT
+      freshness:
+        warn_after: {count: 12, period: hour}
+        error_after: {count: 24, period: hour}
+
+    tables:
+
+      - name: film
+        description: One row per film title. 1,000 rows.
+      - name: actor
+        description: One row per actor. 200 rows.
+      - name: category
+        description: Film genre lookup. 16 rows, including the 'Children' genre.
+      - name: film_actor
+        description: Many-to-many bridge between film and actor. 5,462 rows.
+      - name: film_category
+        description: >
+          Film-to-genre assignment. 1,000 rows - verified exactly one category
+          per film, which is why dim_film can carry category inline without
+          fanning out.
+      - name: language
+        description: Language lookup for film.language_id. 6 rows.
+      - name: inventory
+        description: >
+          Physical copies of films held per store. 4,581 rows. Undated, and
+          verified identical to Sakila's copy, so Sakila rentals resolve
+          against it cleanly.
+
+      # --- REPLICATED BUT NOT CONSUMED --------------------------------------
+      # Pagila's transactions and parties. Each has a Sakila counterpart that IS
+      # used. The dated ones are the genuinely dangerous ones.
+
+      - name: rental
+        description: >
+          DO NOT USE - use `sakila.rental` instead. Dated 2022-02-14 to
+          2022-08-23, whereas every other dated table in this project sits in
+          2005-2006. Joining this to Sakila payments yields ~6,000-day rental
+          durations with no error raised.
+      - name: payment
+        description: >
+          DO NOT USE - use `sakila.payment` instead. Dated 2022 (see
+          `pagila.rental`). Also a natively PARTITIONED table - parent plus seven
+          monthly partitions - so if those partition streams are ever re-selected
+          in Airbyte, reading this double-counts revenue.
+      - name: customer
+        description: >
+          DO NOT USE - use `sakila.customer` instead. Its `create_date` sits on
+          the 2022 timeline, and it splits activity across `active` (integer) and
+          `activebool` where Sakila has a single boolean.
+      - name: address
+        description: DO NOT USE - use `sakila.address`. Kept with the parties it belongs to.
+      - name: city
+        description: DO NOT USE - use `sakila.city`. Kept with the parties it belongs to.
+      - name: country
+        description: DO NOT USE - use `sakila.country`. Kept with the parties it belongs to.
+      - name: staff
+        description: >
+          DO NOT USE - use `sakila.staff` instead. fact_revenue attributes store
+          through staff_id, so mixing sources here would cross timelines.
+      - name: store
+        description: DO NOT USE - use `sakila.store`. Both copies are the same 2 rows.
+
+  - name: sakila
+    description: >
+      Raw Sakila (MySQL) replica landed by Airbyte. Used for TRANSACTIONS and
+      the parties to them - rental, payment, customer, staff, store and the
+      address hierarchy. Every dated table in the project comes from here, so
+      all time-based logic sits on one consistent 2005-2006 timeline.
+    database: SADA_DB
+    schema: SAKILA
+
+    config:
+      loaded_at_field: _AIRBYTE_EXTRACTED_AT
+      freshness:
+        warn_after: {count: 12, period: hour}
+        error_after: {count: 24, period: hour}
+
+    tables:
+
+      # --- CONSUMED: transactions and parties -------------------------------
+
+      - name: rental
+        description: >
+          One row per rental event. 16,044 rows, 183 of which have a null
+          return_date (still out at the time of extract).
+      - name: payment
+        description: >
+          One row per payment. 16,049 rows totalling 67,416.51. Exactly one
+          payment per rental for the 16,044 linked rows, plus 5 rows with a
+          null rental_id - see fact_revenue for how that revenue is retained.
+      - name: customer
+        description: One row per customer. 599 rows across 2 stores.
+      - name: address
+        description: Street-level address. 603 rows.
+      - name: city
+        description: City lookup. 600 rows.
+      - name: country
+        description: Country lookup. 109 rows.
+      - name: staff
+        description: >
+          One row per staff member. 2 rows. Also the store attribution path for
+          payments, which is what lets the 5 orphan payments still roll up to a
+          store.
+      - name: store
+        description: One row per store. 2 rows.
+
+      # --- REPLICATED BUT NOT CONSUMED --------------------------------------
+      # Sakila's copy of the film catalogue. Verified byte-identical to Pagila's
+      # on title/name/id, so unlike Pagila's dated tables these are merely
+      # redundant rather than dangerous. The catalogue is taken from Pagila to
+      # keep one consistent story about which source owns what.
+
+      - name: film
+        description: NOT CONSUMED - the catalogue comes from `pagila.film`. Verified identical by title.
+      - name: actor
+        description: NOT CONSUMED - use `pagila.actor`. Verified identical by name.
+      - name: category
+        description: NOT CONSUMED - use `pagila.category`. Verified identical by name.
+      - name: film_actor
+        description: NOT CONSUMED - use `pagila.film_actor`.
+      - name: film_category
+        description: NOT CONSUMED - use `pagila.film_category`.
+      - name: language
+        description: NOT CONSUMED - use `pagila.language`.
+      - name: inventory
+        description: >
+          NOT CONSUMED - use `pagila.inventory`. Verified identical on
+          (inventory_id, film_id, store_id), which is what makes the single
+          cross-source join in this project safe.
+      - name: film_text
+        description: >
+          NOT CONSUMED - a MySQL-only denormalised search table (film title and
+          description, backing a fulltext index). Pagila has no equivalent; it
+          uses a tsvector `fulltext` column on `film` instead.
+
+          1,000 rows, populated by the ins_film/upd_film/del_film triggers in
+          `init_scripts/mysql/01_sakila_schema.sql`. It was empty for a while -
+          those triggers had been removed because stock Sakila writes them with
+          DELIMITER, which the Airflow SQL operator cannot send - and an empty
+          table has no MAX(_AIRBYTE_EXTRACTED_AT), so it had to be excluded from
+          freshness. The triggers were rewritten as single-statement bodies, so
+          it is now checked like every other table.

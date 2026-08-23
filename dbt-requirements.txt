@@ -1,0 +1,3 @@
+# Installed into /opt/dbt_venv by the Dockerfile, deliberately isolated from
+# Airflow's own dependency set. Pinned so an image rebuild is reproducible.
+dbt-snowflake==1.12.0
